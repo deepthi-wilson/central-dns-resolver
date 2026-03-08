@@ -1,0 +1,108 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# docker-compose.yml — Secure Terraform Runner for Central DNS Resolver
+#
+# Usage:
+#   docker compose run --rm init      # terraform init
+#   docker compose run --rm validate  # terraform validate
+#   docker compose run --rm plan      # terraform plan  (saves plan to /workspace/tfplan)
+#   docker compose run --rm apply     # terraform apply (applies saved plan)
+#
+# AWS credentials are read from your local ~/.aws directory (read-only mount).
+# To select a named profile, set AWS_PROFILE in your PowerShell session:
+#   $env:AWS_PROFILE       = "my-network-account-profile"
+#   $env:AWS_DEFAULT_REGION = "eu-west-1"   # optional if set in ~/.aws/config
+# ─────────────────────────────────────────────────────────────────────────────
+
+version: "3.9"
+
+# Shared configuration block — all services inherit this
+x-terraform-common: &terraform-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+
+  volumes:
+    # ── Working environment (writable: Terraform writes .terraform/, lock, plan files)
+    - type: bind
+      source: ./environments/network-account
+      target: /workspace
+      read_only: false
+
+    # ── Root-level Terraform files (read-only: container cannot modify source)
+    - type: bind
+      source: ./modules
+      target: /workspace/modules
+      read_only: true
+
+    - type: bind
+      source: ./locals.tf
+      target: /workspace/locals.tf
+      read_only: true
+
+    - type: bind
+      source: ./variables.tf
+      target: /workspace/variables.tf
+      read_only: true
+
+    - type: bind
+      source: ./outputs.tf
+      target: /workspace/outputs.tf
+      read_only: true
+
+    # ── AWS credentials: mount your local ~/.aws directory (read-only)
+    #    Container runs as root so this lands correctly at /root/.aws
+    - type: bind
+      source: ${USERPROFILE}/.aws
+      target: /root/.aws
+      read_only: true
+
+  # ── AWS auth — read from the mounted ~/.aws/credentials file
+  environment:
+    - AWS_DEFAULT_REGION=us-east-1
+    - AWS_SDK_LOAD_CONFIG=1 # Tell the Go SDK to honour ~/.aws/config too
+    - TF_LOG # Optional: DEBUG | INFO | WARN | ERROR
+
+  # ── Security hardening
+  security_opt:
+    - no-new-privileges:true # Prevent privilege escalation inside the container
+
+  # ── Provide a writable /tmp to Terraform (needed for provider downloads)
+  tmpfs:
+    - /tmp:mode=1777
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Services — one per Terraform command
+# ─────────────────────────────────────────────────────────────────────────────
+services:
+
+  # terraform init — initialise backend and download providers
+  init:
+    <<: *terraform-common
+    command: [ "init", "-upgrade" ]
+
+  # terraform validate — check configuration syntax without connecting to AWS
+  validate:
+    <<: *terraform-common
+    command: [ "validate" ]
+
+  # terraform plan — generate and save an execution plan
+  plan:
+    <<: *terraform-common
+    command: [ "plan", "-out=/workspace/tfplan" ]
+
+  # terraform apply — apply the saved plan (requires prior 'plan' run)
+  apply:
+    <<: *terraform-common
+    command: [ "apply", "/workspace/tfplan" ]
+
+  # terraform destroy — DANGER: destroys all managed resources
+  destroy:
+    <<: *terraform-common
+    command: [ "destroy", "-auto-approve" ]
+
+  # terraform shell — interactive shell for ad-hoc commands
+  shell:
+    <<: *terraform-common
+    entrypoint: [ "/bin/sh" ]
+    stdin_open: true
+    tty: true
